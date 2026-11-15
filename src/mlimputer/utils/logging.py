@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, Union
 from logging.handlers import RotatingFileHandler
 
 
@@ -17,7 +17,17 @@ class LogLevel(str, Enum):
 
 
 class MLImputerLogger:
-    """Custom singleton logger for MLImputer."""
+    """Custom singleton logger for MLImputer.
+
+    Console output goes to stdout at INFO and above; change it with
+    ``logger.set_level("WARNING")``. A rotating DEBUG log file is also written
+    to ``~/.mlimputer/logs`` (override the folder with the
+    ``MLIMPUTER_LOG_DIR`` environment variable, or set
+    ``MLIMPUTER_DISABLE_FILE_LOGS=1`` to turn it off). File logging is
+    best-effort: if the folder cannot be created or written — read-only home
+    directory, container, serverless runtime — the package still imports and
+    logs to the console only.
+    """
 
     _instance: Optional["MLImputerLogger"] = None
 
@@ -36,28 +46,63 @@ class MLImputerLogger:
         logger.setLevel(logging.DEBUG)
 
         if not logger.handlers:
-            # Console handler
             console_handler = logging.StreamHandler(sys.stdout)
             console_handler.setLevel(logging.INFO)
             console_format = logging.Formatter(" %(name)s - %(levelname)s - %(message)s")
             console_handler.setFormatter(console_format)
+            logger.addHandler(console_handler)
 
-            # File handler
-            log_dir = Path(os.getenv("MLIMPUTER_LOG_DIR", Path.home() / ".mlimputer" / "logs"))
+            file_handler = self._build_file_handler()
+            if file_handler is not None:
+                logger.addHandler(file_handler)
+
+        return logger
+
+    @staticmethod
+    def _build_file_handler() -> Optional[logging.Handler]:
+        """Create the rotating file handler, or None when it is disabled/unavailable."""
+        if os.getenv("MLIMPUTER_DISABLE_FILE_LOGS", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+
+        try:
+            log_dir = Path(os.getenv("MLIMPUTER_LOG_DIR") or Path.home() / ".mlimputer" / "logs")
             log_dir.mkdir(parents=True, exist_ok=True)
             log_file = log_dir / f"mlimputer_{datetime.now():%Y%m%d}.log"
 
             file_handler = RotatingFileHandler(log_file, maxBytes=5_000_000, backupCount=5)
-            file_handler.setLevel(logging.DEBUG)
-            file_format = logging.Formatter(
-                "%(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s"
-            )
-            file_handler.setFormatter(file_format)
+        except (OSError, RuntimeError):
+            # Importing the package must never fail because of logging.
+            return None
 
-            logger.addHandler(console_handler)
-            logger.addHandler(file_handler)
+        file_handler.setLevel(logging.DEBUG)
+        file_format = logging.Formatter(
+            "%(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s"
+        )
+        file_handler.setFormatter(file_format)
+        return file_handler
 
-        return logger
+    def set_level(self, level: Union[str, int, LogLevel]) -> None:
+        """Set the minimum level printed to the console.
+
+        Accepts a name (``"WARNING"``), a ``LogLevel`` or a ``logging``
+        constant. The log file, when enabled, keeps recording DEBUG and above.
+
+        >>> from mlimputer import logger
+        >>> logger.set_level("WARNING")   # hide INFO progress messages
+        """
+        if isinstance(level, LogLevel):
+            level = level.value
+        if isinstance(level, str):
+            resolved = logging.getLevelName(level.upper())
+            if not isinstance(resolved, int):
+                raise ValueError(f"Unknown log level: {level!r}")
+            level = resolved
+
+        for handler in self.logger.handlers:
+            if isinstance(handler, logging.StreamHandler) and not isinstance(
+                handler, logging.FileHandler
+            ):
+                handler.setLevel(level)
 
     def debug(self, message: str):
         self.logger.debug(message)

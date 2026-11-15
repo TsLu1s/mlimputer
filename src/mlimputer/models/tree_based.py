@@ -1,7 +1,7 @@
 from sklearn.ensemble import RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor
 from mlimputer.core.base import BaseImputationModel
 
-from typing import Optional
+from typing import Optional, Union
 
 
 class RandomForestImputation(BaseImputationModel):
@@ -15,7 +15,7 @@ class RandomForestImputation(BaseImputationModel):
         max_depth: Optional[int] = None,
         min_samples_split: int = 2,
         min_samples_leaf: int = 1,
-        max_features: str = "sqrt",
+        max_features: Union[str, int, float, None] = "sqrt",
         **kwargs,
     ):
         super().__init__(
@@ -46,7 +46,7 @@ class ExtraTreesImputation(BaseImputationModel):
         max_depth: Optional[int] = None,
         min_samples_split: int = 2,
         min_samples_leaf: int = 1,
-        max_features: str = "sqrt",
+        max_features: Union[str, int, float, None] = "sqrt",
         **kwargs,
     ):
         super().__init__(
@@ -72,22 +72,24 @@ class GBRImputation(BaseImputationModel):
     def __init__(
         self,
         n_estimators: int = 100,
-        criterion: str = "friedman_mse",
         learning_rate: float = 0.1,
         max_depth: int = 3,
         min_samples_split: int = 2,
         min_samples_leaf: int = 1,
         loss: str = "squared_error",
+        random_state: Optional[int] = 42,
         **kwargs,
     ):
+        # `criterion` is not exposed: it is deprecated in GradientBoostingRegressor.
+        # `random_state` is seeded by default: unseeded fits are not reproducible.
         super().__init__(
             n_estimators=n_estimators,
-            criterion=criterion,
             learning_rate=learning_rate,
             max_depth=max_depth,
             min_samples_split=min_samples_split,
             min_samples_leaf=min_samples_leaf,
             loss=loss,
+            random_state=random_state,
             **kwargs,
         )
         self._initialize_model()

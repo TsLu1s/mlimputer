@@ -1,13 +1,6 @@
 from typing import Dict, Any, Optional
 from dataclasses import dataclass
-from mlimputer.schemas.config import (
-    RandomForestConfig,
-    ExtraTreesConfig,
-    GradientBoostingConfig,
-    KNNConfig,
-    XGBoostConfig,
-    CatBoostConfig,
-)
+from mlimputer.schemas.config import MODEL_CONFIG_REGISTRY
 
 
 @dataclass
@@ -19,7 +12,7 @@ class ImputerParameters:
     GBR: Dict[str, Any]
     KNN: Dict[str, Any]
     XGBoost: Dict[str, Any]
-    Catboost: Dict[str, Any]
+    CatBoost: Dict[str, Any]
 
     def __getitem__(self, key: str) -> Dict[str, Any]:
         """Allow dict-like access."""
@@ -40,7 +33,7 @@ class ImputerParameters:
 
     def keys(self):
         """Get available model keys."""
-        return ["RandomForest", "ExtraTrees", "GBR", "KNN", "XGBoost", "Catboost"]
+        return ["RandomForest", "ExtraTrees", "GBR", "KNN", "XGBoost", "CatBoost"]
 
     def values(self):
         """Get all configuration values."""
@@ -56,9 +49,13 @@ class ImputerParameters:
             if hasattr(self, key):
                 setattr(self, key, value)
 
+    def to_dict(self) -> Dict[str, Dict[str, Any]]:
+        """Return a plain ``{model_name: hyperparameters}`` dict (copies)."""
+        return {key: dict(value) for key, value in self.items()}
+
     def __contains__(self, key: str) -> bool:
         """Check if a model configuration exists."""
-        return hasattr(self, key)
+        return key in self.keys()
 
     def __repr__(self) -> str:
         """String representation."""
@@ -69,21 +66,8 @@ def imputer_parameters() -> ImputerParameters:
     """
     Get default imputation parameters with validation.
     """
-    # Validate each configuration with Pydantic
-    rf_config = RandomForestConfig()
-    et_config = ExtraTreesConfig()
-    gbr_config = GradientBoostingConfig()
-    knn_config = KNNConfig()
-    xgb_config = XGBoostConfig()
-    cb_config = CatBoostConfig()
-
     return ImputerParameters(
-        RandomForest=rf_config.model_dump(),
-        ExtraTrees=et_config.model_dump(),
-        GBR=gbr_config.model_dump(),
-        KNN=knn_config.model_dump(),
-        XGBoost=xgb_config.model_dump(),
-        Catboost=cb_config.model_dump(),
+        **{name: schema().model_dump() for name, schema in MODEL_CONFIG_REGISTRY.items()}
     )
 
 
@@ -101,23 +85,12 @@ def update_model_config(model_name: str, updates: Dict[str, Any]) -> Dict[str, A
     """
     Update model configuration with validation.
     """
-    config_map = {
-        "RandomForest": RandomForestConfig,
-        "ExtraTrees": ExtraTreesConfig,
-        "GBR": GradientBoostingConfig,
-        "KNN": KNNConfig,
-        "XGBoost": XGBoostConfig,
-        "Catboost": CatBoostConfig,
-    }
-
-    config_class = config_map.get(model_name)
+    config_class = MODEL_CONFIG_REGISTRY.get(model_name)
     if not config_class:
         raise ValueError(f"Unknown model: {model_name}")
 
-    # Get current config
     current = get_model_config(model_name)
     current.update(updates)
 
-    # Validate with Pydantic
     validated = config_class(**current)
     return validated.model_dump()

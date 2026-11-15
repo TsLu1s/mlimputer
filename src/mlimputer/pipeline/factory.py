@@ -2,14 +2,7 @@ from typing import Dict, Any, Type, Optional, List, Union
 from mlimputer.core.abstract import AbstractImputer
 from mlimputer.utils.constants import ImputationStrategy
 from mlimputer.core.strategy_mapper import StrategyMapper
-from mlimputer.schemas.config import (
-    RandomForestConfig,
-    ExtraTreesConfig,
-    GradientBoostingConfig,
-    KNNConfig,
-    XGBoostConfig,
-    CatBoostConfig,
-)
+from mlimputer.schemas.config import MODEL_CONFIG_REGISTRY
 from mlimputer.utils.exceptions import ConfigurationError
 from mlimputer.utils.logging import logger
 
@@ -18,13 +11,9 @@ class ImputerFactory:
     """Factory for creating imputation models."""
 
     _registry: Dict[ImputationStrategy, Type[AbstractImputer]] = {}
+    # Derived from the shared schema registry.
     _config_mapping: Dict[ImputationStrategy, Type] = {
-        ImputationStrategy.RANDOM_FOREST: RandomForestConfig,
-        ImputationStrategy.EXTRA_TREES: ExtraTreesConfig,
-        ImputationStrategy.GBR: GradientBoostingConfig,
-        ImputationStrategy.KNN: KNNConfig,
-        ImputationStrategy.XGBOOST: XGBoostConfig,
-        ImputationStrategy.CATBOOST: CatBoostConfig,
+        StrategyMapper.to_enum(name): schema for name, schema in MODEL_CONFIG_REGISTRY.items()
     }
 
     @classmethod
@@ -32,10 +21,10 @@ class ImputerFactory:
         cls, strategy: Union[ImputationStrategy, str], imputer_class: Type[AbstractImputer]
     ) -> None:
         """Register a new imputer class."""
-        # Convert to enum using centralized mapper
         try:
             strategy_enum = StrategyMapper.to_enum(strategy)
         except ValueError as e:
+            logger.warning(f"Failed to register strategy '{strategy}': {e}")
             return
 
         cls._registry[strategy_enum] = imputer_class
@@ -45,14 +34,14 @@ class ImputerFactory:
         cls, strategy: Union[ImputationStrategy, str], config: Optional[Dict[str, Any]] = None
     ) -> AbstractImputer:
         """Create an imputer instance."""
-        # Convert to enum using centralized mapper
         try:
             strategy_enum = StrategyMapper.to_enum(strategy)
         except ValueError as e:
-            raise ConfigurationError(str(e), details={"available": cls.get_available_strategies()})
+            raise ConfigurationError(
+                str(e), details={"available": cls.get_available_strategies()}
+            ) from e
 
         if strategy_enum not in cls._registry:
-            # Attempt to auto-import and register
             cls._auto_register_models()
 
             if strategy_enum not in cls._registry:
@@ -67,7 +56,6 @@ class ImputerFactory:
 
         imputer_class = cls._registry[strategy_enum]
 
-        # Validate configuration
         if config:
             config_class = cls._config_mapping.get(strategy_enum)
             if config_class:
@@ -79,9 +67,9 @@ class ImputerFactory:
             return imputer
         except Exception as e:
             raise ConfigurationError(
-                f"Failed to create imputer: {str(e)}",
+                f"Failed to create {StrategyMapper.to_string(strategy_enum)} imputer: {str(e)}",
                 details={"strategy": StrategyMapper.to_string(strategy_enum), "config": config},
-            )
+            ) from e
 
     @classmethod
     def get_available_strategies(cls) -> List[str]:
@@ -94,7 +82,8 @@ class ImputerFactory:
     def _auto_register_models(cls):
         """Auto-register all available models."""
         try:
-            from mlimputer.models import tree_based, neighbors, boosting
+            # Importing these modules registers their strategies.
+            from mlimputer.models import tree_based, neighbors, boosting  # noqa: F401
         except ImportError as e:
             logger.warning(f"Could not load models: {e}")
 

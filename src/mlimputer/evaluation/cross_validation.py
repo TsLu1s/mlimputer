@@ -1,15 +1,15 @@
 import numpy as np
 import pandas as pd
 
-from typing import List, Optional, Literal, Union
+from typing import Callable, List, Optional, Literal, Tuple, Union
 from sklearn.model_selection import KFold, StratifiedKFold
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, clone
 
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.preprocessing import LabelEncoder
 import time
 
-from mlimputer.evaluation.abstract import AbstractValidator
+from mlimputer.evaluation.abstract import AbstractValidator, unique_model_names
 from mlimputer.utils.constants import (
     ProblemType,
     MetricsComplement,
@@ -19,6 +19,7 @@ from mlimputer.utils.constants import (
     FoldStrategy,
 )
 from mlimputer.evaluation.metrics import MetricsCalculator
+from mlimputer.evaluation.detection import detect_problem_type
 from mlimputer.utils.logging import logger
 
 import warnings
@@ -34,6 +35,9 @@ class CrossValidator(AbstractValidator):
         config = config or CrossValidationConfig()
         super().__init__(config)
         self.config: CrossValidationConfig = config
+        # (fold, model) pairs that failed, exposed through get_failures().
+        self.failures: List[dict] = []
+        self._pos_label = None
 
     def validate(
         self,
@@ -47,17 +51,32 @@ class CrossValidator(AbstractValidator):
             ]
         ] = None,
         y: Optional[pd.Series] = None,
+        preprocessor: Optional[
+            Callable[[pd.DataFrame, pd.DataFrame], Tuple[pd.DataFrame, pd.DataFrame]]
+        ] = None,
     ) -> CrossValidationResult:
         """
         Performs cross-validation.
+
+        Parameters
+        ----------
+        preprocessor : callable, optional
+            (X_train, X_val) -> (X_train_processed, X_val_processed). Invoked
+            inside each fold AFTER the split, so any fitting (e.g. imputation
+            or encoding) is done on train_idx only — preventing leakage into
+            the validation fold. If a preprocessor raises, the fold's models
+            are skipped and the failure is recorded in self.failures.
+
+        Notes
+        -----
+        Each fold trains a fresh ``sklearn.base.clone`` of every model, so the
+        estimator objects passed in are left unfitted and untouched. Models
+        sharing a class name are reported as ``Name_1``, ``Name_2``, ...
         """
-        # Validate inputs
         self._validate_inputs(X, target, models, y)
 
-        # Prepare features and target, ensuring no contamination
         X_features, y = self._prepare_data(X, target, y)
 
-        # Convert string to ProblemType enum if necessary
         if problem_type is not None:
             if isinstance(problem_type, str):
                 self._problem_type = ProblemType(problem_type)
@@ -66,12 +85,19 @@ class CrossValidator(AbstractValidator):
         else:
             self._problem_type = self._detect_problem_type(y)
 
-        # Create splits based on problem type
+        # A fold may hold no positive sample, so the positive class comes from the full target.
+        self._pos_label = None
+        if self._problem_type == ProblemType.BINARY_CLASSIFICATION:
+            labels = np.unique(np.asarray(y))
+            self._pos_label = labels[-1] if len(labels) > 0 else None
+
         splits = self._create_splits(X_features, y)
 
-        results_list = []
+        model_names = unique_model_names(models)
 
-        # Suppress convergence warnings if needed
+        results_list = []
+        self.failures = []
+
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=ConvergenceWarning)
 
@@ -79,96 +105,116 @@ class CrossValidator(AbstractValidator):
                 if self.config.verbose > 0:
                     logger.info(f"Processing fold {fold_idx + 1}/{self.config.n_splits}")
 
-                X_train, X_val = X_features.iloc[train_idx], X_features.iloc[val_idx]
-                y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+                X_train = X_features.iloc[train_idx].reset_index(drop=True)
+                X_val = X_features.iloc[val_idx].reset_index(drop=True)
+                y_train = y.iloc[train_idx].reset_index(drop=True)
+                y_val = y.iloc[val_idx].reset_index(drop=True)
 
-                for model in models:
+                # Preprocessing is fitted on the training fold only (no leakage).
+                if preprocessor is not None:
+                    try:
+                        X_train, X_val = preprocessor(X_train, X_val)
+                    except Exception as e:
+                        logger.error(f"Preprocessor failed at fold {fold_idx + 1}: {e}")
+                        self.failures.append(
+                            {
+                                "fold": fold_idx + 1,
+                                "stage": "preprocessor",
+                                "model": None,
+                                "error": str(e),
+                            }
+                        )
+                        continue
+
+                for model, model_name in zip(models, model_names):
                     if self.config.verbose > 1:
-                        logger.debug(f"Training {model.__class__.__name__}...")
+                        logger.debug(f"Training {model_name}...")
 
                     try:
                         result = self._evaluate_model(
-                            model=model,
+                            model=self._fresh_estimator(model),
                             X_train=X_train,
                             y_train=y_train,
                             X_val=X_val,
                             y_val=y_val,
                             fold=fold_idx + 1,
+                            model_name=model_name,
                         )
                         results_list.append(result)
                     except Exception as e:
-                        logger.error(f"Error training {model.__class__.__name__}: {str(e)}")
+                        logger.error(f"Error training {model_name}: {str(e)}")
+                        self.failures.append(
+                            {
+                                "fold": fold_idx + 1,
+                                "stage": "model_fit",
+                                "model": model_name,
+                                "error": str(e),
+                            }
+                        )
                         continue
 
         self.results = results_list
         self.leaderboard = self._create_leaderboard(results_list)
         self._is_validated = True
 
-        return self._create_cv_result(models, results_list)
+        return self._create_cv_result(model_names, results_list)
+
+    def get_failures(self) -> List[dict]:
+        """Return per-fold failures collected during the last validate() run."""
+        return list(self.failures)
 
     def _detect_problem_type(self, y: pd.Series) -> ProblemType:
-        """
-        Detect problem type from target variable.
-        """
-        n_unique = y.nunique()
+        """Detect problem type from target variable (shared detector)."""
+        return detect_problem_type(y)
 
-        if y.dtype in ["float64", "float32"] or n_unique > 20:
-            return ProblemType.REGRESSION
-        elif n_unique == 2:
-            return ProblemType.BINARY_CLASSIFICATION
-        else:
-            return ProblemType.MULTICLASS_CLASSIFICATION
+    @staticmethod
+    def _fresh_estimator(model: BaseEstimator) -> BaseEstimator:
+        """Unfitted copy of ``model`` for one fold.
+
+        Falls back to the instance itself for objects that do not implement
+        the scikit-learn cloning protocol.
+        """
+        try:
+            return clone(model)
+        except Exception:  # noqa: BLE001 - any non-clonable estimator
+            return model
 
     def _create_splits(self, X: pd.DataFrame, y: pd.Series, **kwargs) -> List[tuple]:
         """
         Create cross-validation splits.
+
+        Classification targets get stratified folds (class ratios preserved
+        in every fold) unless ``fold_strategy`` is KFOLD; regression always
+        uses plain K-fold.
         """
-        # Use stratified for classification, regular KFold for regression
-        if (
-            self._problem_type == ProblemType.REGRESSION
-            or self.config.fold_strategy == FoldStrategy.KFOLD
-        ):
-            splitter = KFold(
-                n_splits=self.config.n_splits,
-                shuffle=self.config.shuffle,
-                random_state=self.config.random_state,
-            )
-            return list(splitter.split(X))
-        else:
-            # Stratified for both binary and multiclass
+        # random_state is only meaningful (and only accepted) when shuffling
+        random_state = self.config.random_state if self.config.shuffle else None
+
+        stratify = (
+            self._problem_type != ProblemType.REGRESSION
+            and self.config.fold_strategy != FoldStrategy.KFOLD
+        )
+        if stratify:
             splitter = StratifiedKFold(
                 n_splits=self.config.n_splits,
                 shuffle=self.config.shuffle,
-                random_state=self.config.random_state,
+                random_state=random_state,
             )
-            return list(splitter.split(X, y))
+            try:
+                return list(splitter.split(X, y))
+            except ValueError as e:
+                logger.warning(f"Stratified folds not possible ({e}); falling back to K-fold")
 
-    # Alias for backward compatibility
+        splitter = KFold(
+            n_splits=self.config.n_splits,
+            shuffle=self.config.shuffle,
+            random_state=random_state,
+        )
+        return list(splitter.split(X))
+
     def cross_validate(self, *args, **kwargs):
         """Alias for validate method (backward compatibility)."""
         return self.validate(*args, **kwargs)
-
-    def _create_splits(self, X: pd.DataFrame, y: pd.Series, **kwargs) -> List[tuple]:
-        """
-        Create cross-validation splits.
-        """
-        if (
-            self._problem_type == ProblemType.REGRESSION
-            or self.config.fold_strategy == FoldStrategy.KFOLD
-        ):
-            splitter = KFold(
-                n_splits=self.config.n_splits,
-                shuffle=self.config.shuffle,
-                random_state=self.config.random_state,
-            )
-            return list(splitter.split(X))
-        else:
-            splitter = StratifiedKFold(
-                n_splits=self.config.n_splits,
-                shuffle=self.config.shuffle,
-                random_state=self.config.random_state,
-            )
-            return list(splitter.split(X, y))
 
     def _evaluate_model(
         self,
@@ -178,61 +224,33 @@ class CrossValidator(AbstractValidator):
         X_val: pd.DataFrame,
         y_val: pd.Series,
         fold: Optional[int] = None,
+        model_name: Optional[str] = None,
     ) -> EvaluationResult:
         """Evaluate a single model on a train/validation split."""
-        model_name = model.__class__.__name__
+        model_name = model_name or model.__class__.__name__
 
-        # Train model
         start_time = time.time()
         model.fit(X_train, y_train)
         training_time = time.time() - start_time
 
-        # Make predictions
         start_time = time.time()
         y_pred = model.predict(X_val)
         prediction_time = time.time() - start_time
 
-        # Calculate metrics based on problem type
         if self._problem_type == ProblemType.REGRESSION:
             metrics_result = MetricsCalculator.calculate_regression_metrics(y_val, y_pred)
         elif self._problem_type == ProblemType.BINARY_CLASSIFICATION:
-            metrics_result = MetricsCalculator.calculate_binary_metrics(y_val, y_pred)
+            metrics_result = MetricsCalculator.calculate_binary_metrics(
+                y_val, y_pred, pos_label=self._pos_label
+            )
         else:  # MULTICLASS_CLASSIFICATION
             metrics_result = MetricsCalculator.calculate_multiclass_metrics(y_val, y_pred)
 
-        # Map full metric names to abbreviated keys
-        metric_mapping = {
-            "Mean Absolute Error": "mae",
-            "Mean Squared Error": "mse",
-            "Root Mean Squared Error": "rmse",
-            "R2 Score": "r2",
-            "Mean Absolute Percentage Error": "mape",
-            "Explained Variance Score": "explained_variance",
-            "Max Error": "max_error",
-            "Accuracy": "accuracy",
-            "Precision": "precision",
-            "Recall": "recall",
-            "F1 Score": "f1",
-            "F1": "f1",
-            "AUC": "auc",
-        }
-
-        # Convert metrics to use abbreviated keys
+        # Keep only the leaderboard metrics, under their abbreviated keys.
         abbreviated_metrics = {}
         for key, value in metrics_result.metrics.items():
-            abbreviated_key = metric_mapping.get(key, key.lower())
-            # Only include metrics that are in the expected schema
-            if abbreviated_key in [
-                "mae",
-                "mse",
-                "rmse",
-                "r2",
-                "mape",
-                "accuracy",
-                "precision",
-                "recall",
-                "f1",
-            ]:
+            abbreviated_key = MetricsCalculator.to_abbreviation(key)
+            if abbreviated_key in MetricsCalculator._AGGREGATE_UPPERCASE:
                 abbreviated_metrics[abbreviated_key] = value
 
         return EvaluationResult(
@@ -263,25 +281,11 @@ class CrossValidator(AbstractValidator):
         leaderboard = pd.DataFrame(rows)
 
         if not leaderboard.empty:
-            # Add aggregate statistics (now returns modified DataFrame)
             leaderboard = self._add_aggregate_metrics(leaderboard)
 
-            # Get primary metric and map to abbreviated form
             primary_metric = MetricsCalculator.get_primary_metric(self._problem_type)
+            abbreviated_metric = MetricsCalculator.to_abbreviation(primary_metric)
 
-            # Mapping for primary metrics to abbreviated form
-            metric_mapping = {
-                "Mean Absolute Error": "mae",
-                "MAE": "mae",
-                "F1 Score": "f1",
-                "F1": "f1",
-                "Accuracy": "accuracy",
-            }
-
-            # Get the abbreviated column name
-            abbreviated_metric = metric_mapping.get(primary_metric, primary_metric.lower())
-
-            # Check if the column exists in the DataFrame
             if abbreviated_metric in leaderboard.columns:
                 direction = MetricsCalculator.get_metric_direction(primary_metric)
                 ascending = direction == MetricsComplement.MINIMIZE.value
@@ -306,7 +310,6 @@ class CrossValidator(AbstractValidator):
             agg_row = {"Model": model_name, "Fold": "Aggregate"}
 
             for metric in metric_columns:
-                # Only create uppercase versions for standard metrics
                 display_name = (
                     metric.upper()
                     if metric
@@ -314,8 +317,8 @@ class CrossValidator(AbstractValidator):
                     else metric
                 )
                 agg_row[f"{display_name} Mean"] = model_results[metric].mean()
-                if self.config.verbose > 1:
-                    agg_row[f"{display_name} Std"] = model_results[metric].std()
+                # Sample std across folds (NaN when only one fold completed).
+                agg_row[f"{display_name} Std"] = model_results[metric].std()
 
             aggregated_rows.append(agg_row)
 
@@ -323,11 +326,11 @@ class CrossValidator(AbstractValidator):
         return pd.concat([leaderboard, agg_df], ignore_index=True)
 
     def _create_cv_result(
-        self, models: List[BaseEstimator], results: List[EvaluationResult]
+        self, model_names: List[str], results: List[EvaluationResult]
     ) -> CrossValidationResult:
         """Create CrossValidationResult object."""
         return CrossValidationResult(
-            model_name=models[0].__class__.__name__ if models else "Unknown",
+            model_name=", ".join(model_names) if model_names else "Unknown",
             strategy=self.config.strategy.value,
             n_folds=self.config.n_splits,
             fold_results=results,
@@ -350,34 +353,46 @@ class CrossValidator(AbstractValidator):
             y = X[target].copy()
             X_features = X.drop(columns=[target])
         else:
-            # Even if y is provided, remove target from X if it exists (prevent contamination)
+            # Never let the target leak into the features.
             if target in X.columns:
                 X_features = X.drop(columns=[target])
             else:
                 X_features = X.copy()
 
-        # Final safety check: ensure target is absolutely not in features
         if target in X_features.columns:
             X_features = X_features.drop(columns=[target])
             logger.warning(
                 f"Target column '{target}' was found in features and removed to prevent contamination"
             )
 
-        if y.dtype == "object":
+        n_missing = int(y.isna().sum())
+        if n_missing:
+            raise ValueError(
+                f"Target column '{target}' contains {n_missing} missing value(s). "
+                f"Drop or fill those rows before validation."
+            )
+
+        if (
+            pd.api.types.is_object_dtype(y)
+            or pd.api.types.is_string_dtype(y)
+            or isinstance(y.dtype, pd.CategoricalDtype)
+        ):
             le = LabelEncoder()
-            y = pd.Series(le.fit_transform(y), index=y.index)
+            y = pd.Series(le.fit_transform(np.asarray(y)), index=y.index)
 
         return X_features, y
 
 
-# Backward compatibility function
 def cross_validation(
-    X: pd.DataFrame, target: str, n_splits: int = 5, models: List[BaseEstimator] = []
+    X: pd.DataFrame,
+    target: str,
+    n_splits: int = 5,
+    models: Optional[List[BaseEstimator]] = None,
 ) -> pd.DataFrame:
     """
     Legacy cross-validation function for backward compatibility.
     """
     config = CrossValidationConfig(n_splits=n_splits)
     validator = CrossValidator(config)
-    validator.validate(X, target, models)  # Returns CrossValidationResult
-    return validator.get_leaderboard()  # Return DataFrame for backward compatibility
+    validator.validate(X, target, models or [])
+    return validator.get_leaderboard()

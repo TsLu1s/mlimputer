@@ -16,6 +16,31 @@ from mlimputer.evaluation.metrics import MetricsCalculator
 from mlimputer.utils.logging import logger
 
 
+def unique_model_names(models: List[BaseEstimator]) -> List[str]:
+    """Display name per model, unique within the list.
+
+    The class name is used as-is when it occurs once. Several models of the
+    same class (e.g. two RandomForests with different depths) get a numeric
+    suffix - ``RandomForestRegressor_1``, ``RandomForestRegressor_2`` - so
+    their results stay on separate leaderboard rows instead of being merged.
+    """
+    totals: Dict[str, int] = {}
+    for model in models:
+        name = model.__class__.__name__
+        totals[name] = totals.get(name, 0) + 1
+
+    seen: Dict[str, int] = {}
+    names = []
+    for model in models:
+        name = model.__class__.__name__
+        if totals[name] == 1:
+            names.append(name)
+        else:
+            seen[name] = seen.get(name, 0) + 1
+            names.append(f"{name}_{seen[name]}")
+    return names
+
+
 class AbstractValidator(ABC):
     """Abstract base class for all validators."""
 
@@ -57,24 +82,16 @@ class AbstractValidator(ABC):
         return self.leaderboard.copy()
 
     def _detect_problem_type(self, y: pd.Series) -> ProblemType:
-        """Detect problem type from target variable."""
-        categorical_dtypes = {"object", "category"}
+        """Detect problem type from target variable (shared detector)."""
+        from mlimputer.evaluation.detection import detect_problem_type
 
-        if y.dtype in categorical_dtypes:
-            n_classes = y.nunique()
-            if n_classes == 2:
-                return ProblemType.BINARY_CLASSIFICATION
-            else:
-                return ProblemType.MULTICLASS_CLASSIFICATION
-        else:
-            return ProblemType.REGRESSION
+        return detect_problem_type(y)
 
     def _validate_inputs(self, X, target, models, y=None):
         """Validate inputs for evaluation."""
         if X is None or X.empty:
             raise ValueError("Input DataFrame is empty")
 
-        # Only require target in X if y is not provided separately
         if y is None and target not in X.columns:
             raise ValueError(f"Target column '{target}' not found in DataFrame")
 
@@ -87,7 +104,6 @@ class AbstractValidator(ABC):
             return {}
 
         metrics_dict = {}
-        # Get all unique metric keys
         all_keys = set()
         for r in results:
             all_keys.update(r.metrics.keys())
@@ -134,24 +150,14 @@ class AbstractValidator(ABC):
         primary_metric = MetricsCalculator.get_primary_metric(self._problem_type)
         direction = MetricsCalculator.get_metric_direction(primary_metric)
 
-        # Map full metric name to abbreviated key
-        metric_mapping = {
-            "Mean Absolute Error": "mae",
-            "MAE": "mae",
-            "F1 Score": "f1",
-            "F1": "f1",
-            "Accuracy": "accuracy",
-        }
-        abbreviated_metric = metric_mapping.get(primary_metric, primary_metric.lower())
+        abbreviated_metric = MetricsCalculator.to_abbreviation(primary_metric)
 
-        # Get metric values with appropriate defaults
         default_value = float("inf") if direction == MetricsComplement.MINIMIZE.value else 0
         values = [r.metrics.get(abbreviated_metric, default_value) for r in results]
 
-        # Determine if it is need minimum or maximum
         is_minimize = direction == MetricsComplement.MINIMIZE.value
 
-        # XOR logic: get_best XOR is_minimize determines if it is wanted min or max
+        # The best of a minimised metric, or the worst of a maximised one, is its minimum.
         want_minimum = get_best == is_minimize
 
         extreme_idx = np.argmin(values) if want_minimum else np.argmax(values)

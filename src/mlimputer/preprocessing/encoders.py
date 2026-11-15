@@ -10,7 +10,17 @@ from mlimputer.utils.logging import logger
 
 
 class AutoLabelEncoder(AbstractEncoder):
-    """Automatic label encoder for categorical features with unknown value handling."""
+    """Automatic label encoder for categorical features with unknown value handling.
+
+    Every categorical column gets an integer code per category plus one
+    reserved code (``unknown_value``) that absorbs missing values and
+    categories that were not present at fit time.
+
+    Categories are compared by their string form, so object columns holding
+    non-string or mixed values (``1``, ``"a"``, ``2.5``) are encoded
+    consistently instead of failing; ``inverse_transform`` therefore returns
+    strings.
+    """
 
     def __init__(self, unknown_value: str = "Unknown"):
         """Initialize AutoLabelEncoder."""
@@ -19,55 +29,99 @@ class AutoLabelEncoder(AbstractEncoder):
         self._unknown_value = unknown_value
         self._unknown_indices: Dict[str, int] = {}
         self._categorical_columns: list = []
+        # column -> {category (as str) -> integer code}
+        self._mappings: Dict[str, Dict[str, int]] = {}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Encoders pickled by older releases lack the lookup tables; rebuild them.
+        self.__dict__.update(state)
+        if "_mappings" not in state:
+            self._mappings = {
+                col: {str(cls): idx for idx, cls in enumerate(le.classes_)}
+                for col, le in self._label_encoders.items()
+            }
 
     def fit(self, X: pd.DataFrame, y: Optional[pd.Series] = None) -> "AutoLabelEncoder":
         """Fit label encoders for each categorical column only."""
         super().fit(X, y)
 
-        # Identify categorical columns (object or category dtype, not numeric or datetime)
+        # Reset per-column state so refitting never keeps stale columns.
+        self._label_encoders = {}
+        self._unknown_indices = {}
+        self._mappings = {}
+
         self._categorical_columns = X.select_dtypes(
-            include=["object", "category"], exclude=["datetime64", "timedelta64"]
+            include=["object", "category", "string"], exclude=["datetime64", "timedelta64"]
         ).columns.tolist()
 
         if not self._categorical_columns:
-            logger.info("No categorical columns found to encode")
+            logger.debug("No categorical columns found to encode")
             return self
 
-        logger.info(f"Found {len(self._categorical_columns)} categorical columns to encode")
+        logger.debug(f"Found {len(self._categorical_columns)} categorical columns to encode")
 
         for col in self._categorical_columns:
+            # Normalised to str so mixed-type columns sort consistently.
+            unique_values = {str(v) for v in pd.unique(X[col].dropna())}
+            unique_values.add(self._unknown_value)
+
             le = LabelEncoder()
-            # Fit on unique values including unknown
-            unique_values = X[col].dropna().unique()
-            unique_with_unknown = np.append(unique_values, self._unknown_value)
-            le.fit(unique_with_unknown)
+            le.fit(sorted(unique_values))
 
             self._label_encoders[col] = le
-            # Store the index for unknown value
-            self._unknown_indices[col] = le.transform([self._unknown_value])[0]
+            self._mappings[col] = {str(cls): idx for idx, cls in enumerate(le.classes_)}
+            self._unknown_indices[col] = self._mappings[col][self._unknown_value]
 
             logger.debug(
-                f"Fitted label encoder for column '{col}' with {len(unique_values)} unique values"
+                f"Fitted label encoder for column '{col}' with "
+                f"{len(unique_values) - 1} unique values"
             )
 
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Transform categorical features to numerical values."""
+        """Transform categorical features to numerical values.
+
+        Unseen categories at transform time are mapped to the reserved
+        unknown index. This is potentially out-of-distribution for the
+        downstream model — a warning is emitted listing the affected
+        column(s) and a count of unseen values so callers can detect drift.
+        """
         self._validate_fitted()
         X_encoded = X.copy()
 
-        # Only transform categorical columns that were fitted
         for col in self._categorical_columns:
             if col not in X.columns:
                 logger.warning(f"Column '{col}' not found in input DataFrame")
                 continue
 
-            le = self._label_encoders[col]
+            mapping = self._mappings[col]
             unknown_idx = self._unknown_indices[col]
 
-            # Transform with unknown value handling
-            X_encoded[col] = X[col].apply(lambda x: self._safe_transform(x, le, unknown_idx))
+            # Vectorised encoding; missing values get code -1.
+            codes, uniques = pd.factorize(X[col])
+            lookup = np.fromiter(
+                (mapping.get(str(value), -1) for value in uniques),
+                dtype=np.int64,
+                count=len(uniques),
+            )
+
+            encoded = np.full(len(codes), unknown_idx, dtype=np.int64)
+            observed = codes >= 0
+            if observed.any():
+                encoded[observed] = lookup[codes[observed]]
+
+            # Unseen categories (not NaN) signal feature drift.
+            unseen_rows = encoded == -1
+            if unseen_rows.any():
+                sample = [uniques[i] for i in np.flatnonzero(lookup == -1)[:5]]
+                logger.warning(
+                    f"Column '{col}': {int(unseen_rows.sum())} value(s) outside the fitted "
+                    f"category set were encoded as 'Unknown'. Sample: {sample}"
+                )
+                encoded[unseen_rows] = unknown_idx
+
+            X_encoded[col] = encoded
 
         return X_encoded
 
@@ -80,32 +134,16 @@ class AutoLabelEncoder(AbstractEncoder):
             if col not in X.columns:
                 continue
 
-            le = self._label_encoders[col]
-            # Handle potential out-of-bounds indices
-            X_decoded[col] = X[col].apply(lambda x: self._safe_inverse_transform(x, le))
+            classes = np.asarray(self._label_encoders[col].classes_, dtype=object)
+            # Missing or out-of-range codes decode to the unknown value.
+            codes = pd.to_numeric(X[col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            valid = ~np.isnan(codes) & (codes >= 0) & (codes < len(classes))
+
+            decoded = np.full(len(codes), self._unknown_value, dtype=object)
+            decoded[valid] = classes[codes[valid].astype(np.int64)]
+            X_decoded[col] = decoded
 
         return X_decoded
-
-    def _safe_transform(self, value: Any, encoder: LabelEncoder, unknown_idx: int) -> int:
-        """Safely transform a value with unknown handling."""
-        if pd.isna(value):
-            return unknown_idx
-        try:
-            if value in encoder.classes_:
-                return encoder.transform([value])[0]
-            else:
-                return unknown_idx
-        except:
-            return unknown_idx
-
-    def _safe_inverse_transform(self, value: Any, encoder: LabelEncoder) -> Any:
-        """Safely inverse transform a value."""
-        if pd.isna(value):
-            return self._unknown_value
-        try:
-            return encoder.inverse_transform([int(value)])[0]
-        except:
-            return self._unknown_value
 
     def get_encoder_info(self) -> Dict[str, Dict[str, Any]]:
         """Get information about fitted encoders."""
@@ -113,7 +151,7 @@ class AutoLabelEncoder(AbstractEncoder):
         for col, le in self._label_encoders.items():
             info[col] = {
                 "n_classes": len(le.classes_),
-                "classes": le.classes_.tolist()[:10],  # First 10 classes
+                "classes": le.classes_.tolist()[:10],
                 "unknown_index": self._unknown_indices[col],
             }
         return info

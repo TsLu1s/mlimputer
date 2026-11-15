@@ -55,10 +55,6 @@ class ClassificationMetric(str, Enum):
     PRECISION = "Precision"
     RECALL = "Recall"
     F1 = "F1"
-    # Additional metrics that could be added
-    # ROC_AUC = "ROC AUC"
-    # LOG_LOSS = "Log Loss"
-    # CONFUSION_MATRIX = "Confusion Matrix"
 
 
 class MetricsComplement(str, Enum):
@@ -94,8 +90,14 @@ class ValidationStrategy(str, Enum):
 
 
 class FoldStrategy(str, Enum):
-    """Cross-validation strategies."""
+    """Cross-validation strategies.
 
+    AUTO picks stratified folds for classification targets and plain K-fold
+    for regression. KFOLD and STRATIFIED force one or the other (STRATIFIED
+    still falls back to K-fold for a regression target).
+    """
+
+    AUTO = "auto"
     KFOLD = "kfold"
     STRATIFIED = "stratified"
 
@@ -113,7 +115,12 @@ class ImputationStrategy(str, Enum):
 
 @dataclass
 class ImputationContext:
-    """Context information for imputation process."""
+    """Context information for imputation process.
+
+    train_indices stores POSITIONAL indices (compatible with iloc) of rows
+    where the target column is non-null. The companion test set is recovered
+    at transform time from the live null mask, so it is not stored here.
+    """
 
     column_name: str
     missing_count: int
@@ -121,7 +128,6 @@ class ImputationContext:
     column_dtype: str
     imputation_order: int
     train_indices: list
-    test_indices: list
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -140,11 +146,15 @@ class CrossValidationConfig(BaseValidationConfig):
 
     n_splits: int = 5
     shuffle: bool = True
-    fold_strategy: FoldStrategy = FoldStrategy.KFOLD
+    fold_strategy: FoldStrategy = FoldStrategy.AUTO
 
     def __post_init__(self):
-        """Set strategy after initialization."""
+        """Set strategy after initialization and validate the fold settings."""
         self.strategy = ValidationStrategy.CROSS_VALIDATION
+        # Accept the plain strings "auto" / "kfold" / "stratified" too.
+        self.fold_strategy = FoldStrategy(self.fold_strategy)
+        if self.n_splits < 2:
+            raise ValueError(f"n_splits must be at least 2; got {self.n_splits}")
 
 
 @dataclass
@@ -159,10 +169,8 @@ class ImputationState:
 
     @property
     def is_fitted(self) -> bool:
-        return bool(self.fitted_models)
-
-
-##################################################################################
+        # A fit with no per-column models (no missing values) still counts as fitted.
+        return self.fit_timestamp is not None
 
 
 class MetricType(str, Enum):
@@ -182,7 +190,8 @@ class MetricType(str, Enum):
 class EvaluationResult(BaseModel):
     """Model for evaluation results."""
 
-    model_config = ConfigDict(use_enum_values=True)
+    # protected_namespaces=() allows the `model_name` field.
+    model_config = ConfigDict(use_enum_values=True, protected_namespaces=())
     model_name: str
     metrics: Dict[MetricType, float]
     fold: Optional[int] = None
@@ -196,6 +205,7 @@ class EvaluationResult(BaseModel):
 class CrossValidationResult(BaseModel):
     """Model for cross-validation results."""
 
+    model_config = ConfigDict(protected_namespaces=())
     model_name: str
     strategy: str
     n_folds: int
@@ -205,14 +215,3 @@ class CrossValidationResult(BaseModel):
     best_fold: int
     worst_fold: int
     total_time: float
-
-
-@dataclass
-class PipelineStep:
-    """Represents a single step in the pipeline."""
-
-    name: str
-    operation: str
-    component: Any
-    params: Dict[str, Any] = field(default_factory=dict)
-    is_fitted: bool = False

@@ -1,4 +1,3 @@
-import numpy as np
 import xgboost as xgb
 from catboost import CatBoostRegressor
 
@@ -7,6 +6,9 @@ from mlimputer.core.base import BaseImputationModel
 
 class XGBoostImputation(BaseImputationModel):
     """XGBoost imputation model."""
+
+    # Native-API spellings XGBoost accepts in place of the scikit-learn names.
+    _NATIVE_ALIASES = {"eta", "lambda", "alpha", "seed", "nthread"}
 
     def __init__(
         self,
@@ -20,6 +22,12 @@ class XGBoostImputation(BaseImputationModel):
         colsample_bytree: float = 1,
         **kwargs,
     ):
+        # XGBoost silently ignores unknown options, so reject them here.
+        known = set(xgb.XGBRegressor().get_params()) | self._NATIVE_ALIASES
+        unknown = sorted(set(kwargs) - known)
+        if unknown:
+            raise TypeError(f"Unknown XGBoost parameter(s): {unknown}")
+
         super().__init__(
             n_estimators=n_estimators,
             objective=objective,
@@ -36,12 +44,15 @@ class XGBoostImputation(BaseImputationModel):
     def _initialize_model(self) -> None:
         """Initialize XGBoost model."""
         params = self.model_params.copy()
-        params["verbosity"] = 0
+        params.setdefault("verbosity", 0)
         self.model = xgb.XGBRegressor(**params)
 
 
 class CatBoostImputation(BaseImputationModel):
     """CatBoost imputation model."""
+
+    # CatBoost accepts at most one of these.
+    _VERBOSITY_KEYS = ("verbose", "silent", "logging_level", "verbose_eval")
 
     def __init__(
         self,
@@ -69,6 +80,12 @@ class CatBoostImputation(BaseImputationModel):
     def _initialize_model(self) -> None:
         """Initialize CatBoost model."""
         params = self.model_params.copy()
-        params["save_snapshot"] = False
-        params["verbose"] = False
+        params.setdefault("save_snapshot", False)
+        # Stops CatBoost writing catboost_info/ into the working directory.
+        params.setdefault("allow_writing_files", False)
+        if not any(key in params for key in self._VERBOSITY_KEYS):
+            params["verbose"] = False
+        # `random_seed` and `random_state` are synonyms and mutually exclusive.
+        if "random_seed" in params:
+            params.pop("random_state", None)
         self.model = CatBoostRegressor(**params)

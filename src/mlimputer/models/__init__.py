@@ -2,7 +2,6 @@ from mlimputer.core.base import BaseImputationModel
 from mlimputer.models.tree_based import RandomForestImputation, ExtraTreesImputation, GBRImputation
 from mlimputer.models.neighbors import KNNImputation
 
-# Optional boosting models
 try:
     from mlimputer.models.boosting import XGBoostImputation, CatBoostImputation
 
@@ -19,21 +18,17 @@ def register_all_models():
     from mlimputer.pipeline.factory import ImputerFactory
     from mlimputer.utils.constants import ImputationStrategy
 
-    # Tree-based models (always available)
     ImputerFactory.register(ImputationStrategy.RANDOM_FOREST, RandomForestImputation)
     ImputerFactory.register(ImputationStrategy.EXTRA_TREES, ExtraTreesImputation)
     ImputerFactory.register(ImputationStrategy.GBR, GBRImputation)
 
-    # Neighbor-based models
     ImputerFactory.register(ImputationStrategy.KNN, KNNImputation)
 
-    # Boosting models (optional)
     if BOOSTING_AVAILABLE:
         ImputerFactory.register(ImputationStrategy.XGBOOST, XGBoostImputation)
         ImputerFactory.register(ImputationStrategy.CATBOOST, CatBoostImputation)
 
 
-# Register all models when module is imported
 register_all_models()
 
 __all__ = [

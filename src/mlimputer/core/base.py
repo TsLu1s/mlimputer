@@ -37,7 +37,6 @@ class BaseImputationModel(AbstractImputer):
         """Set model parameters."""
         self.model_params.update(params)
         self._is_fitted = False
-        # Reinitialize model with new params
         self._initialize_model()
         return self
 

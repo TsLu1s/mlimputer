@@ -1,5 +1,7 @@
 from mlimputer.schemas.config import (
     ImputerConfig,
+    ModelConfig,
+    MODEL_CONFIG_REGISTRY,
     RandomForestConfig,
     ExtraTreesConfig,
     GradientBoostingConfig,
@@ -7,10 +9,17 @@ from mlimputer.schemas.config import (
     XGBoostConfig,
     CatBoostConfig,
 )
-from mlimputer.schemas.parameters import imputer_parameters, update_model_config
+from mlimputer.schemas.parameters import (
+    ImputerParameters,
+    imputer_parameters,
+    update_model_config,
+)
 
 __all__ = [
     "ImputerConfig",
+    "ModelConfig",
+    "MODEL_CONFIG_REGISTRY",
+    "ImputerParameters",
     "RandomForestConfig",
     "ExtraTreesConfig",
     "GradientBoostingConfig",

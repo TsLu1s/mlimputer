@@ -13,9 +13,13 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
     PATTERNS = ["random", "column_wise", "correlated"]
 
     def __init__(self, random_state: int = 42):
-        """Initialize generator with random state."""
+        """Initialize generator with random state.
+
+        The generator owns a private random stream, so creating or using it
+        never reseeds or advances NumPy's global generator.
+        """
         self.random_state = random_state
-        np.random.seed(random_state)
+        self._rng = np.random.RandomState(random_state)
 
     def _get_default_params(self) -> Dict[str, Any]:
         """Get default generation parameters."""
@@ -43,7 +47,6 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
         **kwargs,
     ) -> Tuple[pd.DataFrame, pd.Series]:
         """Generate dataset with missing values for imputation testing."""
-        # Validate parameters
         params = self._validate_params(
             n_samples=n_samples,
             n_features=n_features,
@@ -55,20 +58,15 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
             **kwargs,
         )
 
-        # Generate base dataset
         X, y = self._create_base_dataset(params)
 
-        # Convert to DataFrame
         X = self._to_dataframe(X, params["n_features"])
 
-        # Add categorical features
         if params["n_categorical"] > 0:
             X = self._add_categorical_features(X, params)
 
-        # Apply missing pattern
         X = self._apply_missingness(X, params)
 
-        # Format target
         y = self._format_target(y, params["task"])
 
         return X, y
@@ -115,13 +113,21 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Generate multiclass classification dataset."""
         n_classes = max(3, params["n_classes"])
+        n_informative = int(params["n_features"] * 0.6)
+        # make_classification requires n_classes * n_clusters_per_class <= 2 ** n_informative.
+        if n_classes > 2**n_informative:
+            raise ValueError(
+                f"n_features={params['n_features']} gives only {n_informative} informative "
+                f"feature(s), too few to separate {n_classes} classes; increase n_features"
+            )
+        n_clusters = 2 if n_classes * 2 <= 2**n_informative else 1
         return make_classification(
             n_samples=params["n_samples"],
             n_features=params["n_features"],
-            n_informative=int(params["n_features"] * 0.6),
+            n_informative=n_informative,
             n_redundant=int(params["n_features"] * 0.2),
             n_classes=n_classes,
-            n_clusters_per_class=2,
+            n_clusters_per_class=n_clusters,
             flip_y=0.01,
             class_sep=0.8,
             random_state=self.random_state,
@@ -139,7 +145,7 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
 
         for i in range(n_categorical):
             categories = self._generate_categories(i)
-            X[f"cat_{i}"] = np.random.choice(categories, n_samples)
+            X[f"cat_{i}"] = self._rng.choice(categories, n_samples)
 
         return X
 
@@ -171,7 +177,7 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
         numeric_cols = self._get_numeric_columns(X)
 
         for col in numeric_cols:
-            mask = np.random.random(len(X)) < rate
+            mask = self._rng.random_sample(len(X)) < rate
             X.loc[mask, col] = np.nan
 
         return X
@@ -182,7 +188,7 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
 
         for i, col in enumerate(numeric_cols):
             col_rate = self._calculate_column_rate(rate, i)
-            mask = np.random.random(len(X)) < col_rate
+            mask = self._rng.random_sample(len(X)) < col_rate
             X.loc[mask, col] = np.nan
 
         return X
@@ -193,7 +199,7 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
 
         for col in numeric_cols:
             threshold = X[col].quantile(0.3)
-            mask = (X[col] < threshold) & (np.random.random(len(X)) < rate * 2)
+            mask = (X[col] < threshold) & (self._rng.random_sample(len(X)) < rate * 2)
             X.loc[mask, col] = np.nan
 
         return X
@@ -232,21 +238,17 @@ class ImputationDatasetGenerator(BaseDatasetGenerator):
         """Generate comprehensive benchmark datasets."""
         benchmark = {}
 
-        # Regression datasets
         benchmark["small_reg"] = self.quick_regression(500, missing_rate=0.1)
         benchmark["medium_reg"] = self.quick_regression(2000, missing_rate=0.15)
         benchmark["large_reg"] = self.quick_regression(5000, missing_rate=0.2)
 
-        # Binary classification
         benchmark["small_binary"] = self.quick_binary(500, missing_rate=0.1)
         benchmark["medium_binary"] = self.quick_binary(2000, missing_rate=0.15)
 
-        # Multiclass classification
         benchmark["small_multi"] = self.quick_multiclass(500, n_classes=3, missing_rate=0.1)
         benchmark["medium_multi"] = self.quick_multiclass(2000, n_classes=5, missing_rate=0.15)
         benchmark["large_multi"] = self.quick_multiclass(5000, n_classes=4, missing_rate=0.2)
 
-        # Special patterns
         benchmark["correlated_reg"] = self.generate(
             task="regression", n_samples=1000, missing_pattern="correlated", missing_rate=0.25
         )

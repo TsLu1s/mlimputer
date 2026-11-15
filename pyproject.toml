@@ -1,3 +1,79 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlimputer"
+description = "MLimputer - Missing Data Imputation Framework for Machine Learning"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Luís Fernando da Silva Santos", email = "luisf_ssantos@hotmail.com" },
+]
+keywords = [
+    "machine learning",
+    "missing data imputation",
+    "data preprocessing",
+    "supervised learning",
+    "predictive imputation",
+    "multivariate imputation",
+    "random forest imputation",
+    "gradient boosting imputation",
+    "knn imputation",
+    "automated imputation",
+    "missing values",
+    "data science",
+    "ml pipeline",
+]
+classifiers = [
+    "Intended Audience :: Education",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Customer Service",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Healthcare Industry",
+    "Intended Audience :: Telecommunications Industry",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "numpy>=1.20.0",
+    "pandas>=1.3.0",
+    "scikit-learn>=1.0.0",
+    "pydantic>=2.0.0",
+    "catboost>=1.1.1",
+    "xgboost>=2.0,<3",
+    "joblib>=1.0.0",
+    "tqdm>=4.62.0",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0", "pytest-cov>=4.0"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "black", "isort", "build", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/TsLu1s/MLimputer"
+Repository = "https://github.com/TsLu1s/MLimputer"
+"Bug Tracker" = "https://github.com/TsLu1s/MLimputer/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "mlimputer.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+# `pytest` works from a plain checkout: no install or PYTHONPATH needed.
+testpaths = ["tests"]
+pythonpath = ["src"]
+
 [tool.isort]
 profile = "black"
 line_length = 100
